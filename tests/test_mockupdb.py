@@ -26,12 +26,14 @@ except ImportError:
 from bson import (Binary, BSON, Code, DBRef, Decimal128, MaxKey, MinKey,
                   ObjectId, Regex, SON, Timestamp)
 from pymongo import MongoClient, WriteConcern
+from pymongo.errors import OperationFailure
 from pymongo.server_api import ServerApi
 
 import mockupdb
 from mockupdb import (go, going, Command, CommandBase, Matcher, MockupDB,
                       Request, OpInsert, OP_MSG_FLAGS, OpMsg, OpQuery,
-                      QUERY_FLAGS, OP_MSG, OP_COMPRESSED)
+                      QUERY_FLAGS, OP_MSG, OP_COMPRESSED,
+                      OpReply)
 
 
 @contextlib.contextmanager
@@ -301,6 +303,25 @@ class TestAutoHello(unittest.TestCase):
         client = self._client(auto_ismaster={'maxWireVersion': 9, 'foo': 1})
         self.assertEqual(1, client.admin.command('hello')['foo'])
 
+    def test_hello_op_reply(self):
+        # An OP_MSG request gets an OP_MSG reply, even if given an OpReply.
+        server = MockupDB(auto_ismaster=OpReply({'maxWireVersion': 9}))
+        server.run()
+        self.addCleanup(server.stop)
+        body = (Struct('<I').pack(0) + Struct('<b').pack(0)
+                + BSON.encode(SON([('hello', 1), ('$db', 'admin')])))
+        header = Struct('<iiii').pack(16 + len(body), 1, 0, OP_MSG)
+        with socket.create_connection(server.address, timeout=10) as sock:
+            sock.sendall(header + body)
+            with sock.makefile('rb') as f:
+                length, _, _, opcode = Struct('<iiii').unpack(f.read(16))
+                reply = f.read(length - 16)
+
+        self.assertEqual(OP_MSG, opcode)
+        # Skip flagBits and the section kind.
+        self.assertEqual({'maxWireVersion': 9, 'ok': 1},
+                         BSON(reply[5:]).decode())
+
     def test_stable_api(self):
         # With a server API version, PyMongo handshakes with "hello".
         server = MockupDB(auto_ismaster=True)
@@ -426,6 +447,17 @@ class TestCompression(unittest.TestCase):
         # The request really was compressed.
         decompress.assert_called_with(mock.ANY, compressor_id)
 
+    def test_wrong_uncompressed_size(self):
+        # originalOpcode, uncompressedSize, compressorId (noop), body.
+        body = Struct('<iiB').pack(OP_MSG, 13, 0) + b'x' * 12
+        header = Struct('<iiii').pack(16 + len(body), 1, 0, OP_COMPRESSED)
+        client, server = socket.socketpair()
+        self.addCleanup(client.close)
+        self.addCleanup(server.close)
+        client.sendall(header + body)
+        with self.assertRaisesRegex(ValueError, 'uncompressedSize is 13'):
+            mockupdb.mock_server_receive_request(server, None)
+
     def test_zlib(self):
         self._test_compressor('zlib', 2)
 
@@ -440,6 +472,11 @@ class TestOpMsg(unittest.TestCase):
         self.server.run()
         self.addCleanup(self.server.stop)
         self.client = MongoClient(self.server.uri)
+
+    def test_fail(self):
+        with self.assertRaisesRegex(OperationFailure, 'oops'):
+            with going(self.client.db.command, 'foo'):
+                self.server.receives('foo').fail('oops')
 
     def test_flags(self):
         doc = SON([('foo', 1), ('$db', 'mydb')])

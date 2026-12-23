@@ -19,6 +19,10 @@ Pass ``max_wire_version`` to imitate an older server.
 MockupDB can read compressed requests (``OP_COMPRESSED``). To make a client
 compress, include ``compression`` in the handshake reply.
 
+An ``OpReply`` used to answer an ``OP_MSG`` request is now sent as ``OP_MSG``.
+
+Fix ``fail()`` on ``OP_MSG`` requests, which sent no error to the client.
+
 Unknown ``OP_MSG`` section types now raise ``ValueError``.
 
 If MockupDB cannot handle a request, it now prints the traceback and closes the

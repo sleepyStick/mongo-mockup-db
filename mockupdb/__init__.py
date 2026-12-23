@@ -707,6 +707,19 @@ class OpMsg(CommandBase):
     slave_okay = slave_ok
     """Synonym for `.slave_ok`."""
 
+    def fail(self, err='MockupDB query failure', *args, **kwargs):
+        """Reply with an error: 'ok' is 0, and '$err' and 'errmsg' are `err`.
+
+        OP_MSG has no QueryFailure flag, so no flag is set.
+
+        Returns True so it is suitable as an `~MockupDB.autoresponds` handler.
+        """
+        kwargs.setdefault('ok', 0)
+        kwargs.setdefault('errmsg', err)
+        kwargs['$err'] = err
+        self.replies(*args, **kwargs)
+        return True
+
     @property
     def command_name(self):
         """The command name or None.
@@ -1840,8 +1853,14 @@ def mock_server_receive_request(client, server):
     if opcode == OP_COMPRESSED:
         # originalOpcode, uncompressedSize, compressorId, compressed body.
         opcode = _UNPACK_INT(msg_bytes[:4])[0]
+        uncompressed_size = _UNPACK_INT(msg_bytes[4:8])[0]
         compressor_id = _UNPACK_BYTE(msg_bytes[8:9])[0]
         msg_bytes = _decompress(msg_bytes[9:], compressor_id)
+        if len(msg_bytes) != uncompressed_size:
+            raise ValueError(
+                'OP_COMPRESSED uncompressedSize is %d, but the message'
+                ' decompressed to %d bytes'
+                % (uncompressed_size, len(msg_bytes)))
     if opcode not in OPCODES:
         raise NotImplementedError("Don't know how to unpack opcode %d yet"
                                   % opcode)
@@ -1977,7 +1996,16 @@ def make_op_msg_reply(*args, **kwargs):
     if args and isinstance(args[0], (OpReply, OpMsgReply)):
         if args[1:] or kwargs:
             raise_args_err("can't interpret args")
-        return args[0]
+        if isinstance(args[0], OpMsgReply):
+            return args[0]
+
+        # Send the OpReply's document as OP_MSG. Its flags are specific to
+        # OP_REPLY, so they're dropped.
+        docs = args[0].docs
+        if len(docs) > 1:
+            raise ValueError('OP_MSG reply with multiple documents: %s'
+                             % (docs,))
+        return OpMsgReply(*docs)
 
     return OpMsgReply(*args, **kwargs)
 
