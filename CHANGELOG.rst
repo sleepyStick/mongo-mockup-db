@@ -6,6 +6,30 @@ Changelog
 Next Release
 ------------
 
+MockupDB supports Python 3.11 through 3.15 and requires PyMongo 4 or later. It
+no longer supports Python 2.7, Python 3.10 and older, or PyPy.
+
+The default ``max_wire_version`` is now 29 (MongoDB 9.0) instead of 6, since
+current PyMongo releases refuse to connect to servers older than MongoDB 4.4.
+Pass ``max_wire_version`` to imitate an older server.
+
+``auto_ismaster`` now responds to the ``hello`` command as well as
+``ismaster``.
+
+MockupDB can read compressed requests (``OP_COMPRESSED``). To make a client
+compress, include ``compression`` in the handshake reply.
+
+An ``OpReply`` used to answer an ``OP_MSG`` request is now sent as ``OP_MSG``.
+
+Fix ``fail()`` on ``OP_MSG`` requests, which sent no error to the client.
+
+Unknown ``OP_MSG`` section types now raise ``ValueError``.
+
+If MockupDB cannot handle a request, it now prints the traceback and closes the
+connection instead of leaving the client waiting.
+
+Fix ``MockupDB(ssl=True)`` on Python 3.12 and later.
+
 1.8.1 (2021-10-14)
 ------------------
 

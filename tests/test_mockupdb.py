@@ -6,9 +6,11 @@
 import contextlib
 import datetime
 import os
+import socket
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from struct import Struct
 
 if sys.version_info[0] < 3:
@@ -24,10 +26,14 @@ except ImportError:
 from bson import (Binary, BSON, Code, DBRef, Decimal128, MaxKey, MinKey,
                   ObjectId, Regex, SON, Timestamp)
 from pymongo import MongoClient, WriteConcern
+from pymongo.errors import OperationFailure
+from pymongo.server_api import ServerApi
 
+import mockupdb
 from mockupdb import (go, going, Command, CommandBase, Matcher, MockupDB,
                       Request, OpInsert, OP_MSG_FLAGS, OpMsg, OpQuery,
-                      QUERY_FLAGS)
+                      QUERY_FLAGS, OP_MSG, OP_COMPRESSED,
+                      OpReply)
 
 
 @contextlib.contextmanager
@@ -275,6 +281,58 @@ class TestAutoresponds(unittest.TestCase):
         self.assertEqual('bar', response['foo'])
 
 
+class TestAutoHello(unittest.TestCase):
+    def _client(self, **kwargs):
+        server = MockupDB(**kwargs)
+        server.run()
+        self.addCleanup(server.stop)
+        client = MongoClient(server.uri)
+        self.addCleanup(client.close)
+        return client
+
+    def test_hello(self):
+        client = self._client(auto_ismaster=True,
+                              min_wire_version=1,
+                              max_wire_version=42)
+        hello = client.admin.command('hello')
+        self.assertTrue(hello['isWritablePrimary'])
+        self.assertEqual(1, hello['minWireVersion'])
+        self.assertEqual(42, hello['maxWireVersion'])
+
+    def test_hello_custom_reply(self):
+        client = self._client(auto_ismaster={'maxWireVersion': 9, 'foo': 1})
+        self.assertEqual(1, client.admin.command('hello')['foo'])
+
+    def test_hello_op_reply(self):
+        # An OP_MSG request gets an OP_MSG reply, even if given an OpReply.
+        server = MockupDB(auto_ismaster=OpReply({'maxWireVersion': 9}))
+        server.run()
+        self.addCleanup(server.stop)
+        body = (Struct('<I').pack(0) + Struct('<b').pack(0)
+                + BSON.encode(SON([('hello', 1), ('$db', 'admin')])))
+        header = Struct('<iiii').pack(16 + len(body), 1, 0, OP_MSG)
+        with socket.create_connection(server.address, timeout=10) as sock:
+            sock.sendall(header + body)
+            with sock.makefile('rb') as f:
+                length, _, _, opcode = Struct('<iiii').unpack(f.read(16))
+                reply = f.read(length - 16)
+
+        self.assertEqual(OP_MSG, opcode)
+        # Skip flagBits and the section kind.
+        self.assertEqual({'maxWireVersion': 9, 'ok': 1},
+                         BSON(reply[5:]).decode())
+
+    def test_stable_api(self):
+        # With a server API version, PyMongo handshakes with "hello".
+        server = MockupDB(auto_ismaster=True)
+        server.run()
+        self.addCleanup(server.stop)
+        client = MongoClient(server.uri, server_api=ServerApi('1'))
+        self.addCleanup(client.close)
+        with going(client.admin.command, 'ping'):
+            server.receives('ping').ok()
+
+
 class TestSSL(unittest.TestCase):
     def test_ssl_uri(self):
         server = MockupDB(ssl=True)
@@ -322,7 +380,7 @@ class TestMockupDB(unittest.TestCase):
         self.addCleanup(server.stop)
         ismaster = MongoClient(server.uri).admin.command('isMaster')
         self.assertEqual(ismaster['minWireVersion'], 0)
-        self.assertEqual(ismaster['maxWireVersion'], 9)
+        self.assertEqual(ismaster['maxWireVersion'], 29)
 
     def test_wire_version(self):
         server = MockupDB(auto_ismaster=True,
@@ -371,12 +429,54 @@ class TestResponse(unittest.TestCase):
         self.assertEqual(3, response['ok'])
 
 
+class TestCompression(unittest.TestCase):
+    def _test_compressor(self, compressor, compressor_id):
+        server = MockupDB(auto_ismaster={'ismaster': True,
+                                         'maxWireVersion': 29,
+                                         'compression': [compressor]})
+        server.run()
+        self.addCleanup(server.stop)
+        client = MongoClient(server.uri, compressors=compressor)
+        self.addCleanup(client.close)
+        with mock.patch('mockupdb._decompress',
+                        wraps=mockupdb._decompress) as decompress:
+            with going(client.db.command, 'count', 'collection') as future:
+                server.receives(OpMsg('count', 'collection')).ok(n=1)
+
+        self.assertEqual(1, future()['n'])
+        # The request really was compressed.
+        decompress.assert_called_with(mock.ANY, compressor_id)
+
+    def test_wrong_uncompressed_size(self):
+        # originalOpcode, uncompressedSize, compressorId (noop), body.
+        body = Struct('<iiB').pack(OP_MSG, 13, 0) + b'x' * 12
+        header = Struct('<iiii').pack(16 + len(body), 1, 0, OP_COMPRESSED)
+        client, server = socket.socketpair()
+        self.addCleanup(client.close)
+        self.addCleanup(server.close)
+        client.sendall(header + body)
+        with self.assertRaisesRegex(ValueError, 'uncompressedSize is 13'):
+            mockupdb.mock_server_receive_request(server, None)
+
+    def test_zlib(self):
+        self._test_compressor('zlib', 2)
+
+    @unittest.skipIf(sys.version_info < (3, 14), 'requires compression.zstd')
+    def test_zstd(self):
+        self._test_compressor('zstd', 3)
+
+
 class TestOpMsg(unittest.TestCase):
     def setUp(self):
         self.server = MockupDB(auto_ismaster={'maxWireVersion': 9})
         self.server.run()
         self.addCleanup(self.server.stop)
         self.client = MongoClient(self.server.uri)
+
+    def test_fail(self):
+        with self.assertRaisesRegex(OperationFailure, 'oops'):
+            with going(self.client.db.command, 'foo'):
+                self.server.receives('foo').fail('oops')
 
     def test_flags(self):
         doc = SON([('foo', 1), ('$db', 'mydb')])
@@ -406,6 +506,49 @@ class TestOpMsg(unittest.TestCase):
                 self.assertEqual(op_msg.checksum, 1234)
             else:
                 self.assertEqual(op_msg.checksum, None)
+
+    def _op_msg_body(self, *sections):
+        body = Struct('<I').pack(0)  # flagBits
+        for kind, doc in sections:
+            body += Struct('<b').pack(kind) + BSON.encode(doc)
+        return body
+
+    def _unpack(self, body):
+        return OpMsg.unpack(msg=body, client=None, server=None, request_id=0)
+
+    def test_unknown_payload_type(self):
+        command = SON([('ping', 1), ('$db', 'mydb')])
+        with self.assertRaisesRegex(ValueError, 'unknown payload type 3'):
+            self._unpack(self._op_msg_body((0, command), (3, {})))
+
+
+class TestUndecodableRequest(unittest.TestCase):
+    def _test_hangup(self, opcode, body, error):
+        server = MockupDB()
+        server.run()
+        self.addCleanup(server.stop)
+        header = Struct('<iiii').pack(16 + len(body), 1, 0, opcode)
+        with capture_stderr() as stderr:
+            with socket.create_connection((server.host, server.port),
+                                          timeout=5) as sock:
+                sock.sendall(header + body)
+                # The server closes the connection instead of hanging.
+                self.assertEqual(b'', sock.recv(1))
+
+        self.assertIn(error, stderr.read())
+
+    def test_unknown_payload_type(self):
+        body = Struct('<Ib').pack(0, 3)  # flagBits, payload type.
+        self._test_hangup(OP_MSG, body + BSON.encode({}),
+                          'unknown payload type 3')
+
+    def test_unknown_compressor(self):
+        body = Struct('<iiB').pack(OP_MSG, 0, 9)
+        self._test_hangup(OP_COMPRESSED, body, 'Unknown compressor id 9')
+
+    def test_corrupt_compressed_data(self):
+        body = Struct('<iiB').pack(OP_MSG, 0, 2) + b'junk'
+        self._test_hangup(OP_COMPRESSED, body, 'zlib.error')
 
 
 if __name__ == '__main__':

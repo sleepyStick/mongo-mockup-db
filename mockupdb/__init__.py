@@ -39,6 +39,7 @@ import threading
 import time
 import weakref
 import sys
+import zlib
 from codecs import utf_8_decode as _utf_8_decode
 from collections import OrderedDict
 
@@ -89,7 +90,7 @@ __all__ = [
     'MockupDB', 'go', 'going', 'Future', 'wait_until', 'interactive_server',
 
     'OP_REPLY', 'OP_UPDATE', 'OP_INSERT', 'OP_QUERY', 'OP_GET_MORE',
-    'OP_DELETE', 'OP_KILL_CURSORS', 'OP_MSG',
+    'OP_DELETE', 'OP_KILL_CURSORS', 'OP_COMPRESSED', 'OP_MSG',
 
     'QUERY_FLAGS', 'UPDATE_FLAGS', 'INSERT_FLAGS', 'DELETE_FLAGS',
     'REPLY_FLAGS', 'OP_MSG_FLAGS',
@@ -243,6 +244,7 @@ OP_QUERY = 2004
 OP_GET_MORE = 2005
 OP_DELETE = 2006
 OP_KILL_CURSORS = 2007
+OP_COMPRESSED = 2012
 OP_MSG = 2013
 
 QUERY_FLAGS = OrderedDict([
@@ -661,6 +663,9 @@ class OpMsg(CommandBase):
                                             CODEC_OPTIONS)
                 payload_document[identifier] = documents
                 pos += documents_len
+            else:
+                raise ValueError(
+                    'OP_MSG has unknown payload type %d' % (payload_type,))
 
         remaining = len(msg) - pos
         if checksum_present:
@@ -701,6 +706,19 @@ class OpMsg(CommandBase):
 
     slave_okay = slave_ok
     """Synonym for `.slave_ok`."""
+
+    def fail(self, err='MockupDB query failure', *args, **kwargs):
+        """Reply with an error: 'ok' is 0, and '$err' and 'errmsg' are `err`.
+
+        OP_MSG has no QueryFailure flag, so no flag is set.
+
+        Returns True so it is suitable as an `~MockupDB.autoresponds` handler.
+        """
+        kwargs.setdefault('ok', 0)
+        kwargs.setdefault('errmsg', err)
+        kwargs['$err'] = err
+        self.replies(*args, **kwargs)
+        return True
 
     @property
     def command_name(self):
@@ -1234,19 +1252,22 @@ class MockupDB(object):
       - `request_timeout`: seconds to wait for the next client request, or else
         assert. Default 10 seconds. Pass int(1e6) to disable.
       - `auto_ismaster`: pass ``True`` to autorespond ``{'ok': 1}`` to
-        ismaster requests, or pass a dict or `OpReply`.
+        ismaster and hello requests, or pass a dict or `OpReply` to send in
+        response to both. The two are separate autoresponders: overriding
+        ``ismaster`` with `.autoresponds` does not change the ``hello`` reply,
+        which clients send when a server API version is set.
       - `ssl`: pass ``True`` to require SSL.
-      - `min_wire_version`: the minWireVersion to include in ismaster responses
-        if `auto_ismaster` is True, default 0.
-      - `max_wire_version`: the maxWireVersion to include in ismaster responses
-        if `auto_ismaster` is True, default 9.
+      - `min_wire_version`: the minWireVersion to include in ismaster and hello
+        responses if `auto_ismaster` is True, default 0.
+      - `max_wire_version`: the maxWireVersion to include in ismaster and hello
+        responses if `auto_ismaster` is True, default 29.
       - `uds_path`: a Unix domain socket path. MockupDB will attempt to delete
         the path if it already exists.
     """
 
     def __init__(self, port=None, verbose=False,
                  request_timeout=10, auto_ismaster=None,
-                 ssl=False, min_wire_version=0, max_wire_version=9,
+                 ssl=False, min_wire_version=0, max_wire_version=29,
                  uds_path=None):
         if port is not None and uds_path is not None:
             raise TypeError(
@@ -1282,12 +1303,15 @@ class MockupDB(object):
         self._autoresponders = []
 
         if auto_ismaster is True:
+            wire_versions = {'minWireVersion': min_wire_version,
+                             'maxWireVersion': max_wire_version}
             self.autoresponds(CommandBase('ismaster'),
-                              {'ismaster': True,
-                               'minWireVersion': min_wire_version,
-                               'maxWireVersion': max_wire_version})
+                              dict(wire_versions, ismaster=True))
+            self.autoresponds(CommandBase('hello'),
+                              dict(wire_versions, isWritablePrimary=True))
         elif auto_ismaster:
             self.autoresponds(CommandBase('ismaster'), auto_ismaster)
+            self.autoresponds(CommandBase('hello'), auto_ismaster)
 
     @_synchronized
     def run(self):
@@ -1700,7 +1724,9 @@ class MockupDB(object):
                     break
                 else:
                     raise
-            except AssertionError:
+            except Exception:
+                # E.g. a message we can't decode. Close the connection rather
+                # than leave the client waiting for a reply.
                 traceback.print_exc()
                 break
 
@@ -1799,6 +1825,24 @@ OPCODES = {OP_MSG: OpMsg,
            OP_KILL_CURSORS: OpKillCursors}
 
 
+def _decompress(data, compressor_id):
+    """Decompress the body of an OP_COMPRESSED message."""
+    if compressor_id == 0:  # noop
+        return data
+    elif compressor_id == 1:
+        import snappy  # Requires python-snappy.
+        return snappy.uncompress(data)
+    elif compressor_id == 2:
+        return zlib.decompress(data)
+    elif compressor_id == 3:
+        if sys.version_info >= (3, 14):
+            from compression import zstd
+        else:
+            from backports import zstd  # Requires backports.zstd.
+        return zstd.decompress(data)
+    raise ValueError('Unknown compressor id %d' % (compressor_id,))
+
+
 def mock_server_receive_request(client, server):
     """Take a client socket and return a Request."""
     header = mock_server_receive(client, 16)
@@ -1806,6 +1850,17 @@ def mock_server_receive_request(client, server):
     request_id = _UNPACK_INT(header[4:8])[0]
     opcode = _UNPACK_INT(header[12:])[0]
     msg_bytes = mock_server_receive(client, length - 16)
+    if opcode == OP_COMPRESSED:
+        # originalOpcode, uncompressedSize, compressorId, compressed body.
+        opcode = _UNPACK_INT(msg_bytes[:4])[0]
+        uncompressed_size = _UNPACK_INT(msg_bytes[4:8])[0]
+        compressor_id = _UNPACK_BYTE(msg_bytes[8:9])[0]
+        msg_bytes = _decompress(msg_bytes[9:], compressor_id)
+        if len(msg_bytes) != uncompressed_size:
+            raise ValueError(
+                'OP_COMPRESSED uncompressedSize is %d, but the message'
+                ' decompressed to %d bytes'
+                % (uncompressed_size, len(msg_bytes)))
     if opcode not in OPCODES:
         raise NotImplementedError("Don't know how to unpack opcode %d yet"
                                   % opcode)
@@ -1941,7 +1996,16 @@ def make_op_msg_reply(*args, **kwargs):
     if args and isinstance(args[0], (OpReply, OpMsgReply)):
         if args[1:] or kwargs:
             raise_args_err("can't interpret args")
-        return args[0]
+        if isinstance(args[0], OpMsgReply):
+            return args[0]
+
+        # Send the OpReply's document as OP_MSG. Its flags are specific to
+        # OP_REPLY, so they're dropped.
+        docs = args[0].docs
+        if len(docs) > 1:
+            raise ValueError('OP_MSG reply with multiple documents: %s'
+                             % (docs,))
+        return OpMsgReply(*docs)
 
     return OpMsgReply(*args, **kwargs)
 
